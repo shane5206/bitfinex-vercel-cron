@@ -43,7 +43,8 @@ function parseLadder(input) {
 function planOffers(deployable, frrDaily, cfg) {
   if (!Number.isFinite(deployable) || !Number.isFinite(frrDaily)) return [];
   if (frrDaily <= 0) return [];
-  if (deployable < cfg.minOfferAmount) return [];
+  const budget = cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+  if (budget < cfg.minOfferAmount) return [];
   const period = dailyRateToApy(frrDaily) >= cfg.spikeApy ? cfg.spikePeriodDays : cfg.basePeriodDays;
   const floorRate = ceilTo(
     Math.max(apyToDailyRate(cfg.minRateApy), frrDaily * cfg.frrFloorMult),
@@ -53,7 +54,7 @@ function planOffers(deployable, frrDaily, cfg) {
   if (tiers.length === 0) return [];
   while (tiers.length > 1) {
     const weight2 = tiers.reduce((sum, t) => sum + t.pct, 0);
-    const amounts = tiers.map((t) => deployable * t.pct / weight2);
+    const amounts = tiers.map((t) => budget * t.pct / weight2);
     if (Math.min(...amounts) >= cfg.minOfferAmount) break;
     let dropIdx = 0;
     for (let i = 1; i < tiers.length; i++) {
@@ -64,7 +65,7 @@ function planOffers(deployable, frrDaily, cfg) {
   const weight = tiers.reduce((sum, t) => sum + t.pct, 0);
   return tiers.map((t) => ({
     // 無條件捨去到小數 2 位，確保加總不會超過可用餘額
-    amount: floorTo(deployable * t.pct / weight, 2),
+    amount: floorTo(budget * t.pct / weight, 2),
     rate: Math.max(roundTo(frrDaily * t.mult, 8), floorRate),
     period,
     mult: t.mult
@@ -309,7 +310,9 @@ function loadStrategyConfig() {
     spikeApy: envNum("FUNDING_BOT_SPIKE_APY", 15),
     spikePeriodDays: Math.round(envNum("FUNDING_BOT_SPIKE_PERIOD", 30)),
     minOfferAmount: envNum("FUNDING_BOT_MIN_OFFER", BITFINEX_MIN_FUNDING_OFFER),
-    maxOffers: Math.round(envNum("FUNDING_BOT_MAX_OFFERS", 5))
+    maxOffers: Math.round(envNum("FUNDING_BOT_MAX_OFFERS", 5)),
+    // 0 = 不設限；首次實單測試建議先設小額
+    maxDeploy: envNum("FUNDING_BOT_MAX_DEPLOY", 0)
   };
 }
 async function runForCurrency(apiKey, apiSecret, currencyInput, cfg, dryRun) {
