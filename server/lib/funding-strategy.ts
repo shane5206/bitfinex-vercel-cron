@@ -31,6 +31,11 @@ export interface StrategyConfig {
   minOfferAmount: number;
   /** 一次最多掛幾筆 */
   maxOffers: number;
+  /**
+   * 本次最多動用多少資金，0 代表不設限。
+   * 首次實單測試時可設小額（例如 200），確認流程無誤後再放開。
+   */
+  maxDeploy: number;
 }
 
 /** 策略算出來、預期要掛的單 */
@@ -134,7 +139,10 @@ export function planOffers(
 ): DesiredOffer[] {
   if (!Number.isFinite(deployable) || !Number.isFinite(frrDaily)) return [];
   if (frrDaily <= 0) return [];
-  if (deployable < cfg.minOfferAmount) return [];
+
+  // 先套用單次動用上限，之後一律以 budget 計算
+  const budget = cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+  if (budget < cfg.minOfferAmount) return [];
 
   const period =
     dailyRateToApy(frrDaily) >= cfg.spikeApy ? cfg.spikePeriodDays : cfg.basePeriodDays;
@@ -154,7 +162,7 @@ export function planOffers(
   // 貼近 FRR、確定借得出去的那層，否則錢會全掛在高價空等而賺不到利息。
   while (tiers.length > 1) {
     const weight = tiers.reduce((sum, t) => sum + t.pct, 0);
-    const amounts = tiers.map((t) => (deployable * t.pct) / weight);
+    const amounts = tiers.map((t) => (budget * t.pct) / weight);
 
     if (Math.min(...amounts) >= cfg.minOfferAmount) break;
 
@@ -170,7 +178,7 @@ export function planOffers(
   return tiers
     .map((t) => ({
       // 無條件捨去到小數 2 位，確保加總不會超過可用餘額
-      amount: floorTo((deployable * t.pct) / weight, 2),
+      amount: floorTo((budget * t.pct) / weight, 2),
       rate: Math.max(roundTo(frrDaily * t.mult, 8), floorRate),
       period,
       mult: t.mult,

@@ -21,6 +21,7 @@ const cfg: StrategyConfig = {
   spikePeriodDays: 30,
   minOfferAmount: BITFINEX_MIN_FUNDING_OFFER,
   maxOffers: 5,
+  maxDeploy: 0,
 };
 
 // 機制測試專用的三層 ladder。刻意與 DEFAULT_LADDER 脫鉤，
@@ -196,6 +197,38 @@ describe("預設 ladder 必須貼近 FRR", () => {
     // 對照觀測值：FRR 本身就已高於掛單簿上所有出價
     expect(cheapest).toBeCloseTo(OBSERVED_FRR_APY, 1);
     expect(cheapest).toBeGreaterThan(BOOK_MAX_BID_APY);
+  });
+});
+
+describe("單次動用上限 maxDeploy", () => {
+  const capped: StrategyConfig = { ...cfg, maxDeploy: 200 };
+
+  it("超過上限時只動用上限金額", () => {
+    const offers = planOffers(REAL_DEPLOYABLE, REAL_FRR, capped);
+    const total = offers.reduce((sum, o) => sum + o.amount, 0);
+
+    expect(total).toBeLessThanOrEqual(200);
+    expect(total).toBeGreaterThan(199);
+  });
+
+  it("可佈署資金低於上限時以實際資金為準", () => {
+    const offers = planOffers(180, REAL_FRR, capped);
+    const total = offers.reduce((sum, o) => sum + o.amount, 0);
+
+    expect(total).toBeLessThanOrEqual(180);
+    expect(total).toBeGreaterThan(179);
+  });
+
+  it("上限低於單筆最低金額時不掛任何單", () => {
+    const offers = planOffers(REAL_DEPLOYABLE, REAL_FRR, { ...cfg, maxDeploy: 100 });
+    expect(offers).toEqual([]);
+  });
+
+  it("設為 0 代表不設限", () => {
+    const offers = planOffers(REAL_DEPLOYABLE, REAL_FRR, { ...cfg, maxDeploy: 0 });
+    const total = offers.reduce((sum, o) => sum + o.amount, 0);
+
+    expect(total).toBeGreaterThan(REAL_DEPLOYABLE - 1);
   });
 });
 

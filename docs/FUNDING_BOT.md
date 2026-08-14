@@ -84,6 +84,7 @@
 | `FUNDING_BOT_SPIKE_PERIOD` | `30` | spike 時改用的天期（鎖住高利） |
 | `FUNDING_BOT_MIN_OFFER` | `150` | 單筆最小金額。Bitfinex 規定單筆放貸最低 150 USD 等值，低於此值會被拒單，不建議調低 |
 | `FUNDING_BOT_MAX_OFFERS` | `5` | 一次最多掛幾筆 |
+| `FUNDING_BOT_MAX_DEPLOY` | `0` | 單次最多動用金額，`0` 為不設限。**首次實單測試建議先設 `200`**，確認流程無誤後再移除 |
 | `FUNDING_BOT_NOTIFY` | `changes` | `changes` / `always` / `never` |
 
 ## 三、設定外部排程

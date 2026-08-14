@@ -148,6 +148,8 @@ export function loadStrategyConfig(): StrategyConfig {
     spikePeriodDays: Math.round(envNum("FUNDING_BOT_SPIKE_PERIOD", 30)),
     minOfferAmount: envNum("FUNDING_BOT_MIN_OFFER", BITFINEX_MIN_FUNDING_OFFER),
     maxOffers: Math.round(envNum("FUNDING_BOT_MAX_OFFERS", 5)),
+    // 0 = 不設限；首次實單測試建議先設小額
+    maxDeploy: envNum("FUNDING_BOT_MAX_DEPLOY", 0),
   };
 }
 
