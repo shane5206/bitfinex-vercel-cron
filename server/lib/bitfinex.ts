@@ -23,8 +23,13 @@ export async function bitfinexAuthRequest<T = unknown>(
   apiSecret: string,
   apiPath: string,
   body: Record<string, unknown> = {},
-  retries = 3
+  retries = 3,
+  options: { idempotent?: boolean } = {}
 ): Promise<T> {
+  // 非冪等請求（送出掛單）若在網路層失敗，無法得知 Bitfinex 是否已收單，
+  // 重送可能變成重複掛單。這類請求只在 API 明確回覆錯誤（確定未成立）時重試，
+  // 其餘交給下一次排程依實際掛單狀態修正。
+  const { idempotent = true } = options;
   const bodyStr = JSON.stringify(body);
   let lastError = "Max retries exceeded";
 
@@ -62,6 +67,7 @@ export async function bitfinexAuthRequest<T = unknown>(
       return data as T;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+      if (!idempotent) break;
       if (attempt < retries) {
         await sleep(Math.pow(2, attempt) * 1000);
       }

@@ -1,9 +1,22 @@
 import type { InterestResult } from "./bitfinex";
+import type { Efficiency } from "./funding-efficiency";
+
+/**
+ * 跳脫 Telegram HTML 模式的保留字元。
+ * 外部錯誤訊息可能夾帶 HTML（例如 Bitfinex 回傳 502 錯誤頁），未跳脫會讓整則訊息被拒收。
+ */
+export function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 
 /**
  * 格式化每日利息報告訊息
  */
-export function formatInterestReport(results: InterestResult[], executedAt: Date): string {
+export function formatInterestReport(
+  results: InterestResult[],
+  executedAt: Date,
+  efficiency: Record<string, Efficiency | null> = {}
+): string {
   const dateStr = executedAt.toLocaleString("zh-TW", {
     timeZone: "Asia/Taipei",
     year: "numeric",
@@ -23,12 +36,14 @@ export function formatInterestReport(results: InterestResult[], executedAt: Date
 
   for (const result of results) {
     if (result.error) {
-      message += `<b>${result.accountName}:</b>\n`;
-      message += `❌ 查詢失敗: ${result.error}\n\n`;
+      message += `<b>${escapeHtml(result.accountName)}:</b>\n`;
+      message += `❌ 查詢失敗: ${escapeHtml(result.error)}\n\n`;
     } else {
-      message += `<b>${result.accountName}:</b>\n`;
+      message += `<b>${escapeHtml(result.accountName)}:</b>\n`;
       message += `💰 ${result.totalInterest.toFixed(8)} ${result.currency}`;
-      message += result.entries > 0 ? ` (${result.entries} 筆)\n\n` : `\n\n`;
+      message += result.entries > 0 ? ` (${result.entries} 筆)\n` : `\n`;
+      message += formatEfficiency(efficiency[result.accountName]);
+      message += `\n`;
     }
   }
 
@@ -38,6 +53,20 @@ export function formatInterestReport(results: InterestResult[], executedAt: Date
   message += `<i>成功查詢 ${successCount}/${results.length} 個帳戶</i>`;
 
   return message;
+}
+
+function formatEfficiency(e: Efficiency | null | undefined): string {
+  if (!e) return "";
+
+  let text =
+    `📐 近 ${e.days} 日年化 ${e.netApy.toFixed(2)}%` +
+    `（FRR 淨值 ${e.frrNetApy.toFixed(2)}%，實收率 ${(e.capture * 100).toFixed(0)}%）\n`;
+  if (e.alert) {
+    text +=
+      `⚠️ <b>收益偏低</b>：約等於 ${e.idleEquivalent.toFixed(0)} USD 閒置，` +
+      `每日少賺約 ${e.dailyShortfall.toFixed(2)} USD，請檢查放貸狀態\n`;
+  }
+  return text;
 }
 
 /**

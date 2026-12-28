@@ -11,9 +11,10 @@ import {
   BITFINEX_MIN_FUNDING_OFFER,
   DEFAULT_LADDER,
   dailyRateToApy,
-  needsRequote,
   parseLadder,
+  planActions,
   planOffers,
+  type OfferType,
   type StrategyConfig,
 } from "../lib/funding-strategy";
 import {
@@ -24,10 +25,12 @@ import {
   normalizeCurrency,
   submitFundingOffer,
 } from "../lib/funding";
-import { sendTelegramMessage } from "../lib/telegram";
+import { escapeHtml, sendTelegramMessage } from "../lib/telegram";
 
 export interface PlannedOffer {
+  type: OfferType;
   amount: number;
+  /** 年化 %；FRR 浮動單為當下的 FRR，之後會隨市場變動 */
   rateApy: number;
   period: number;
 }
@@ -138,7 +141,15 @@ export function loadStrategyConfig(): StrategyConfig {
     console.warn(`[FundingBot] FUNDING_BOT_LADDER 格式無效，改用預設 ladder: ${ladderRaw}`);
   }
 
+  const modeRaw = (process.env.FUNDING_BOT_MODE ?? "FRR").trim().toUpperCase();
+  if (modeRaw !== "FRR" && modeRaw !== "LIMIT") {
+    console.warn(`[FundingBot] FUNDING_BOT_MODE 無效，改用 FRR: ${modeRaw}`);
+  }
+
   return {
+    mode: modeRaw === "LIMIT" ? "LIMIT" : "FRR",
+    // 刻意不沿用 FUNDING_BOT_PERIOD_DAYS：舊部署可能設為 2 天，會接不到 FRR 需求
+    frrPeriodDays: Math.round(envNum("FUNDING_BOT_FRR_PERIOD", 30)),
     tiers: parsed ?? DEFAULT_LADDER,
     minRateApy: envNum("FUNDING_BOT_MIN_RATE_APY", 6),
     frrFloorMult: envNum("FUNDING_BOT_FRR_FLOOR_MULT", 0.8),
@@ -180,8 +191,9 @@ async function runForCurrency(
 
     const desired = planOffers(deployable, frr, cfg);
     const planned: PlannedOffer[] = desired.map((d) => ({
+      type: d.type,
       amount: d.amount,
-      rateApy: dailyRateToApy(d.rate),
+      rateApy: d.type === "FRRDELTAVAR" ? frrApy : dailyRateToApy(d.rate),
       period: d.period,
     }));
 
@@ -197,8 +209,9 @@ async function runForCurrency(
       return { ...snapshot, note: "可佈署資金不足或 FRR 異常，未產生報價" };
     }
 
-    if (!needsRequote(offers, desired)) {
-      return { ...snapshot, note: "現有掛單仍在容忍範圍內，維持不動" };
+    const actions = planActions(offers, deployable, frr, cfg);
+    if (actions.cancel.length === 0 && actions.submit.length === 0) {
+      return { ...snapshot, note: "現有掛單仍符合策略，維持不動" };
     }
 
     if (dryRun) {
@@ -206,8 +219,8 @@ async function runForCurrency(
     }
 
     let cancelled = 0;
-    for (const offer of offers) {
-      await cancelFundingOffer(apiKey, apiSecret, offer.id);
+    for (const id of actions.cancel) {
+      await cancelFundingOffer(apiKey, apiSecret, id);
       cancelled++;
     }
 
@@ -216,9 +229,17 @@ async function runForCurrency(
 
     let placed = 0;
     const errors: string[] = [];
-    for (const offer of desired) {
+    for (const offer of actions.submit) {
       try {
-        await submitFundingOffer(apiKey, apiSecret, symbol, offer.amount, offer.rate, offer.period);
+        await submitFundingOffer(
+          apiKey,
+          apiSecret,
+          symbol,
+          offer.type,
+          offer.amount,
+          offer.rate,
+          offer.period
+        );
         placed++;
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -270,7 +291,7 @@ function formatReport(result: FundingBotResult): string {
   message += `\n`;
 
   for (const acc of result.accounts) {
-    message += `━━ <b>${acc.account}</b> ━━\n`;
+    message += `━━ <b>${escapeHtml(acc.account)}</b> ━━\n`;
     message += formatCurrencies(acc.currencies);
   }
 
@@ -284,7 +305,7 @@ function formatCurrencies(currencies: FundingBotCurrencyResult[]): string {
     message += `<b>${c.currency}</b>\n`;
 
     if (c.error) {
-      message += `❌ ${c.error}\n\n`;
+      message += `❌ ${escapeHtml(c.error)}\n\n`;
       continue;
     }
 
@@ -298,7 +319,8 @@ function formatCurrencies(currencies: FundingBotCurrencyResult[]): string {
     if (c.planned && c.planned.length > 0) {
       message += `• 報價：\n`;
       for (const p of c.planned) {
-        message += `   ${p.amount.toFixed(2)} @ ${p.rateApy.toFixed(2)}% (${p.period}天)\n`;
+        const kind = p.type === "FRRDELTAVAR" ? "FRR 浮動，目前 " : "";
+        message += `   ${p.amount.toFixed(2)} @ ${kind}${p.rateApy.toFixed(2)}% (${p.period}天)\n`;
       }
     }
 

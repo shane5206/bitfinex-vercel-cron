@@ -40,11 +40,28 @@ function parseLadder(input) {
   }
   return tiers.length > 0 ? tiers : null;
 }
+function budgetOf(deployable, cfg) {
+  return cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+}
+function useFrrOffers(frrDaily, cfg) {
+  return cfg.mode === "FRR" && dailyRateToApy(frrDaily) >= cfg.minRateApy;
+}
 function planOffers(deployable, frrDaily, cfg) {
   if (!Number.isFinite(deployable) || !Number.isFinite(frrDaily)) return [];
   if (frrDaily <= 0) return [];
-  const budget = cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+  const budget = budgetOf(deployable, cfg);
   if (budget < cfg.minOfferAmount) return [];
+  if (useFrrOffers(frrDaily, cfg)) {
+    return [
+      {
+        type: "FRRDELTAVAR",
+        amount: floorTo(budget, 2),
+        rate: 0,
+        period: cfg.frrPeriodDays,
+        mult: 1
+      }
+    ];
+  }
   const period = dailyRateToApy(frrDaily) >= cfg.spikeApy ? cfg.spikePeriodDays : cfg.basePeriodDays;
   const floorRate = ceilTo(
     Math.max(apyToDailyRate(cfg.minRateApy), frrDaily * cfg.frrFloorMult),
@@ -64,6 +81,7 @@ function planOffers(deployable, frrDaily, cfg) {
   }
   const weight = tiers.reduce((sum, t) => sum + t.pct, 0);
   return tiers.map((t) => ({
+    type: "LIMIT",
     // 無條件捨去到小數 2 位，確保加總不會超過可用餘額
     amount: floorTo(budget * t.pct / weight, 2),
     rate: Math.max(roundTo(frrDaily * t.mult, 8), floorRate),
@@ -77,6 +95,7 @@ function needsRequote(existing, desired, rateTolerance = 0.05, amountTolerance =
   const e = [...existing].sort((a, b) => a.rate - b.rate);
   const d = [...desired].sort((a, b) => a.rate - b.rate);
   for (let i = 0; i < d.length; i++) {
+    if (e[i].type !== d[i].type) return true;
     if (e[i].period !== d[i].period) return true;
     if (Math.abs(e[i].rate - d[i].rate) / d[i].rate > rateTolerance) return true;
     if (Math.abs(e[i].amount - d[i].amount) / Math.max(d[i].amount, 1) > amountTolerance) {
@@ -84,6 +103,19 @@ function needsRequote(existing, desired, rateTolerance = 0.05, amountTolerance =
     }
   }
   return false;
+}
+function planActions(existing, deployable, frrDaily, cfg) {
+  const desired = planOffers(deployable, frrDaily, cfg);
+  if (desired.length === 0) return { cancel: [], submit: [] };
+  if (desired[0].type === "LIMIT") {
+    return needsRequote(existing, desired) ? { cancel: existing.map((o) => o.id), submit: desired } : { cancel: [], submit: [] };
+  }
+  const isKept = (o) => o.type === "FRRDELTAVAR" && o.period >= cfg.frrPeriodDays;
+  const cancel = existing.filter((o) => !isKept(o)).map((o) => o.id);
+  const keptTotal = existing.filter(isKept).reduce((sum, o) => sum + o.amount, 0);
+  const remaining = floorTo(budgetOf(deployable, cfg) - keptTotal, 2);
+  if (remaining < cfg.minOfferAmount) return { cancel, submit: [] };
+  return { cancel, submit: [{ ...desired[0], amount: remaining }] };
 }
 
 // server/lib/bitfinex.ts
@@ -97,7 +129,8 @@ function nextNonce() {
   lastNonce = nonce;
   return nonce.toString();
 }
-async function bitfinexAuthRequest(apiKey, apiSecret, apiPath, body = {}, retries = 3) {
+async function bitfinexAuthRequest(apiKey, apiSecret, apiPath, body = {}, retries = 3, options = {}) {
+  const { idempotent = true } = options;
   const bodyStr = JSON.stringify(body);
   let lastError = "Max retries exceeded";
   for (let attempt = 1; attempt <= retries; attempt++) {
@@ -126,6 +159,7 @@ async function bitfinexAuthRequest(apiKey, apiSecret, apiPath, body = {}, retrie
       return data;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+      if (!idempotent) break;
       if (attempt < retries) {
         await sleep(Math.pow(2, attempt) * 1e3);
       }
@@ -182,29 +216,39 @@ async function fetchActiveFundingOffers(apiKey, apiSecret, symbol) {
     if (!Array.isArray(row)) continue;
     const id = row[0];
     const amount = row[4];
+    const type = row[6];
     const rate = row[14];
     const period = row[15];
     if (typeof id !== "number" || typeof amount !== "number" || typeof rate !== "number" || typeof period !== "number") {
       continue;
     }
-    offers.push({ id, symbol, amount: Math.abs(amount), rate, period });
+    offers.push({
+      id,
+      symbol,
+      type: typeof type === "string" ? type : "",
+      amount: Math.abs(amount),
+      rate,
+      period
+    });
   }
   return offers;
 }
-async function submitFundingOffer(apiKey, apiSecret, symbol, amount, rate, period) {
+async function submitFundingOffer(apiKey, apiSecret, symbol, type, amount, rate, period) {
   const data = await bitfinexAuthRequest(
     apiKey,
     apiSecret,
     "v2/auth/w/funding/offer/submit",
     {
-      type: "LIMIT",
+      type,
       symbol,
       amount: amount.toFixed(2),
       rate: rate.toFixed(8),
       period
-    }
+    },
+    3,
+    { idempotent: false }
   );
-  assertNotificationOk(data, `\u639B\u55AE ${amount.toFixed(2)} @ ${rate.toFixed(8)}`);
+  assertNotificationOk(data, `\u639B\u55AE ${type} ${amount.toFixed(2)} @ ${rate.toFixed(8)}`);
 }
 async function cancelFundingOffer(apiKey, apiSecret, id) {
   const data = await bitfinexAuthRequest(
@@ -223,6 +267,9 @@ function assertNotificationOk(data, label) {
 }
 
 // server/lib/telegram.ts
+function escapeHtml(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 async function sendTelegramMessage(botToken, chatId, text, retries = 3) {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
   for (let attempt = 1; attempt <= retries; attempt++) {
@@ -301,7 +348,14 @@ function loadStrategyConfig() {
   if (ladderRaw && !parsed) {
     console.warn(`[FundingBot] FUNDING_BOT_LADDER \u683C\u5F0F\u7121\u6548\uFF0C\u6539\u7528\u9810\u8A2D ladder: ${ladderRaw}`);
   }
+  const modeRaw = (process.env.FUNDING_BOT_MODE ?? "FRR").trim().toUpperCase();
+  if (modeRaw !== "FRR" && modeRaw !== "LIMIT") {
+    console.warn(`[FundingBot] FUNDING_BOT_MODE \u7121\u6548\uFF0C\u6539\u7528 FRR: ${modeRaw}`);
+  }
   return {
+    mode: modeRaw === "LIMIT" ? "LIMIT" : "FRR",
+    // 刻意不沿用 FUNDING_BOT_PERIOD_DAYS：舊部署可能設為 2 天，會接不到 FRR 需求
+    frrPeriodDays: Math.round(envNum("FUNDING_BOT_FRR_PERIOD", 30)),
     tiers: parsed ?? DEFAULT_LADDER,
     minRateApy: envNum("FUNDING_BOT_MIN_RATE_APY", 6),
     frrFloorMult: envNum("FUNDING_BOT_FRR_FLOOR_MULT", 0.8),
@@ -330,8 +384,9 @@ async function runForCurrency(apiKey, apiSecret, currencyInput, cfg, dryRun) {
     const deployable = wallet.available + openTotal;
     const desired = planOffers(deployable, frr, cfg);
     const planned = desired.map((d) => ({
+      type: d.type,
       amount: d.amount,
-      rateApy: dailyRateToApy(d.rate),
+      rateApy: d.type === "FRRDELTAVAR" ? frrApy : dailyRateToApy(d.rate),
       period: d.period
     }));
     const snapshot = {
@@ -344,23 +399,32 @@ async function runForCurrency(apiKey, apiSecret, currencyInput, cfg, dryRun) {
     if (desired.length === 0) {
       return { ...snapshot, note: "\u53EF\u4F48\u7F72\u8CC7\u91D1\u4E0D\u8DB3\u6216 FRR \u7570\u5E38\uFF0C\u672A\u7522\u751F\u5831\u50F9" };
     }
-    if (!needsRequote(offers, desired)) {
-      return { ...snapshot, note: "\u73FE\u6709\u639B\u55AE\u4ECD\u5728\u5BB9\u5FCD\u7BC4\u570D\u5167\uFF0C\u7DAD\u6301\u4E0D\u52D5" };
+    const actions = planActions(offers, deployable, frr, cfg);
+    if (actions.cancel.length === 0 && actions.submit.length === 0) {
+      return { ...snapshot, note: "\u73FE\u6709\u639B\u55AE\u4ECD\u7B26\u5408\u7B56\u7565\uFF0C\u7DAD\u6301\u4E0D\u52D5" };
     }
     if (dryRun) {
       return { ...snapshot, note: "dry-run\uFF1A\u50C5\u8A08\u7B97\uFF0C\u672A\u5BE6\u969B\u4E0B\u55AE" };
     }
     let cancelled = 0;
-    for (const offer of offers) {
-      await cancelFundingOffer(apiKey, apiSecret, offer.id);
+    for (const id of actions.cancel) {
+      await cancelFundingOffer(apiKey, apiSecret, id);
       cancelled++;
     }
     if (cancelled > 0) await sleep3(1500);
     let placed = 0;
     const errors = [];
-    for (const offer of desired) {
+    for (const offer of actions.submit) {
       try {
-        await submitFundingOffer(apiKey, apiSecret, symbol, offer.amount, offer.rate, offer.period);
+        await submitFundingOffer(
+          apiKey,
+          apiSecret,
+          symbol,
+          offer.type,
+          offer.amount,
+          offer.rate,
+          offer.period
+        );
         placed++;
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -400,7 +464,7 @@ function formatReport(result) {
   message += `
 `;
   for (const acc of result.accounts) {
-    message += `\u2501\u2501 <b>${acc.account}</b> \u2501\u2501
+    message += `\u2501\u2501 <b>${escapeHtml(acc.account)}</b> \u2501\u2501
 `;
     message += formatCurrencies(acc.currencies);
   }
@@ -412,7 +476,7 @@ function formatCurrencies(currencies) {
     message += `<b>${c.currency}</b>
 `;
     if (c.error) {
-      message += `\u274C ${c.error}
+      message += `\u274C ${escapeHtml(c.error)}
 
 `;
       continue;
@@ -429,7 +493,8 @@ function formatCurrencies(currencies) {
       message += `\u2022 \u5831\u50F9\uFF1A
 `;
       for (const p of c.planned) {
-        message += `   ${p.amount.toFixed(2)} @ ${p.rateApy.toFixed(2)}% (${p.period}\u5929)
+        const kind = p.type === "FRRDELTAVAR" ? "FRR \u6D6E\u52D5\uFF0C\u76EE\u524D " : "";
+        message += `   ${p.amount.toFixed(2)} @ ${kind}${p.rateApy.toFixed(2)}% (${p.period}\u5929)
 `;
       }
     }

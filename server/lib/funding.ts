@@ -5,6 +5,8 @@
  * 否則同一把 API key 的 nonce 會互相競爭而觸發 nonce: small。
  */
 import { bitfinexAuthRequest } from "./bitfinex";
+import type { FrrPoint } from "./funding-efficiency";
+import type { OfferType } from "./funding-strategy";
 
 const PUBLIC_API = "https://api-pub.bitfinex.com";
 
@@ -17,6 +19,8 @@ export interface FundingWallet {
 export interface FundingOffer {
   id: number;
   symbol: string;
+  /** LIMIT／FRRDELTAVAR／FRRDELTAFIX */
+  type: string;
   amount: number;
   /** 每日利率小數 */
   rate: number;
@@ -51,6 +55,30 @@ export async function fetchFrr(symbol: string): Promise<number> {
   }
 
   return frr;
+}
+
+/**
+ * 取得最近約 10 天的每小時 FRR（公開端點）。
+ * 格式：[MTS, _, _, FRR, AVG_PERIOD, ...]，其中 FRR 為「每日利率 ÷ 365」，需還原。
+ */
+export async function fetchFrrHistory(symbol: string): Promise<FrrPoint[]> {
+  const res = await fetch(
+    `${PUBLIC_API}/v2/funding/stats/${encodeURIComponent(symbol)}/hist?limit=250`
+  );
+  const data = (await res.json()) as unknown;
+  if (!Array.isArray(data) || data[0] === "error") {
+    throw new Error(`無法取得 ${symbol} FRR 歷史: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+
+  const points: FrrPoint[] = [];
+  for (const row of data) {
+    if (!Array.isArray(row)) continue;
+    const [mts, , , frr] = row as unknown[];
+    if (typeof mts === "number" && typeof frr === "number" && frr > 0) {
+      points.push({ mts, frr: frr * 365 });
+    }
+  }
+  return points;
 }
 
 /**
@@ -102,6 +130,7 @@ export async function fetchActiveFundingOffers(
 
     const id = row[0];
     const amount = row[4];
+    const type = row[6];
     const rate = row[14];
     const period = row[15];
 
@@ -114,17 +143,25 @@ export async function fetchActiveFundingOffers(
       continue;
     }
 
-    offers.push({ id, symbol, amount: Math.abs(amount), rate, period });
+    offers.push({
+      id,
+      symbol,
+      type: typeof type === "string" ? type : "",
+      amount: Math.abs(amount),
+      rate,
+      period,
+    });
   }
 
   return offers;
 }
 
-/** 送出放貸掛單。rate 為每日利率小數。 */
+/** 送出放貸掛單。rate 於 LIMIT 為每日利率小數，於 FRRDELTAVAR 為相對 FRR 的偏移量。 */
 export async function submitFundingOffer(
   apiKey: string,
   apiSecret: string,
   symbol: string,
+  type: OfferType,
   amount: number,
   rate: number,
   period: number
@@ -134,15 +171,17 @@ export async function submitFundingOffer(
     apiSecret,
     "v2/auth/w/funding/offer/submit",
     {
-      type: "LIMIT",
+      type,
       symbol,
       amount: amount.toFixed(2),
       rate: rate.toFixed(8),
       period,
-    }
+    },
+    3,
+    { idempotent: false }
   );
 
-  assertNotificationOk(data, `掛單 ${amount.toFixed(2)} @ ${rate.toFixed(8)}`);
+  assertNotificationOk(data, `掛單 ${type} ${amount.toFixed(2)} @ ${rate.toFixed(8)}`);
 }
 
 /** 撤銷指定掛單 */
