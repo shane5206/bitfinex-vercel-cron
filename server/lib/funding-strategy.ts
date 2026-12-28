@@ -15,7 +15,26 @@ export interface LadderTier {
   mult: number;
 }
 
+/**
+ * 掛單類型（即 Bitfinex API 的 type 欄位）
+ * - FRRDELTAVAR：浮動單，利率 = FRR + 偏移量（本專案固定送 0，也就是貼著 FRR）
+ * - LIMIT：固定利率單
+ */
+export type OfferType = "FRRDELTAVAR" | "LIMIT";
+
 export interface StrategyConfig {
+  /**
+   * 報價模式：
+   * - FRR（預設）：以 FRR 浮動單出借
+   * - LIMIT：以固定利率 ladder 出借
+   *
+   * Bitfinex 規定固定利率單與 FRR 單互不撮合，因此把固定利率開在 FRR 價位，
+   * 並不會接到願意付 FRR 的借款需求，只能等固定利率市場衝高。
+   */
+  mode: "FRR" | "LIMIT";
+  /** FRR 模式的出借天期。付 FRR 的需求集中在 30 天期，更短的天期接不到 */
+  frrPeriodDays: number;
+  /** 以下 tiers／frrFloorMult／basePeriodDays／spike* 僅用於 LIMIT 模式 */
   tiers: LadderTier[];
   /** 絕對利率下限（年化 %）：無論如何都不會用低於此價掛單 */
   minRateApy: number;
@@ -40,8 +59,9 @@ export interface StrategyConfig {
 
 /** 策略算出來、預期要掛的單 */
 export interface DesiredOffer {
+  type: OfferType;
   amount: number;
-  /** 每日利率小數，可直接送進 API */
+  /** 直接送進 API 的 rate：LIMIT 為每日利率小數；FRRDELTAVAR 為相對 FRR 的偏移量 */
   rate: number;
   period: number;
   mult: number;
@@ -50,6 +70,8 @@ export interface DesiredOffer {
 /** 帳戶上目前尚未成交的掛單 */
 export interface ExistingOffer {
   id: number;
+  /** API 回傳的掛單類型 */
+  type: string;
   amount: number;
   rate: number;
   period: number;
@@ -63,12 +85,10 @@ export interface ExistingOffer {
 export const BITFINEX_MIN_FUNDING_OFFER = 150;
 
 /**
- * 預設 ladder：以「資金利用率」為優先，而非往上要高價。
+ * LIMIT 模式的預設 ladder。
  *
- * 依據 2026-08 實測的 fUSD 掛單簿：整本書最高的借款出價僅約 10.25% APY，
- * 而同時間 FRR 為 12.35%。也就是說任何高於 FRR 的報價都沒有對手方，
- * 掛上去必然閒置賺 0。實測亦顯示約 19% 資金空轉造成約 2.4 個百分點的損失，
- * 遠大於調價可能帶來的收益，因此主力貼著 FRR，僅保留小部分捕捉突發行情。
+ * 注意：此模式不是預設模式。2026-06～10 的每小時成交紀錄中，2 天期固定利率
+ * 從未成交到 1.15×FRR，成交到 FRR 的時段也僅占 1～10%，詳見 docs/FUNDING_BOT.md。
  */
 export const DEFAULT_LADDER: LadderTier[] = [
   { pct: 80, mult: 1.0 },
@@ -124,8 +144,21 @@ export function parseLadder(input: string): LadderTier[] | null {
   return tiers.length > 0 ? tiers : null;
 }
 
+/** 本次可動用的預算：套用單次動用上限 */
+function budgetOf(deployable: number, cfg: StrategyConfig): number {
+  return cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+}
+
 /**
- * 依可佈署資金與當前 FRR 算出想掛的 ladder。
+ * 這次該用 FRR 浮動單還是固定利率單。
+ * FRR 跌破絕對下限時退回固定利率單（會掛在下限價位），以維持「不賤價出借」的保證。
+ */
+function useFrrOffers(frrDaily: number, cfg: StrategyConfig): boolean {
+  return cfg.mode === "FRR" && dailyRateToApy(frrDaily) >= cfg.minRateApy;
+}
+
+/**
+ * 依可佈署資金與當前 FRR 算出想掛的單（FRR 模式為單一浮動單，LIMIT 模式為 ladder）。
  *
  * 安全性設計：
  * - FRR 異常（非正數/NaN）時回傳空陣列，寧可不掛單也不要用錯誤利率送出。
@@ -141,8 +174,20 @@ export function planOffers(
   if (frrDaily <= 0) return [];
 
   // 先套用單次動用上限，之後一律以 budget 計算
-  const budget = cfg.maxDeploy > 0 ? Math.min(deployable, cfg.maxDeploy) : deployable;
+  const budget = budgetOf(deployable, cfg);
   if (budget < cfg.minOfferAmount) return [];
+
+  if (useFrrOffers(frrDaily, cfg)) {
+    return [
+      {
+        type: "FRRDELTAVAR",
+        amount: floorTo(budget, 2),
+        rate: 0,
+        period: cfg.frrPeriodDays,
+        mult: 1,
+      },
+    ];
+  }
 
   const period =
     dailyRateToApy(frrDaily) >= cfg.spikeApy ? cfg.spikePeriodDays : cfg.basePeriodDays;
@@ -177,6 +222,7 @@ export function planOffers(
 
   return tiers
     .map((t) => ({
+      type: "LIMIT" as const,
       // 無條件捨去到小數 2 位，確保加總不會超過可用餘額
       amount: floorTo((budget * t.pct) / weight, 2),
       rate: Math.max(roundTo(frrDaily * t.mult, 8), floorRate),
@@ -206,6 +252,7 @@ export function needsRequote(
   const d = [...desired].sort((a, b) => a.rate - b.rate);
 
   for (let i = 0; i < d.length; i++) {
+    if (e[i].type !== d[i].type) return true;
     if (e[i].period !== d[i].period) return true;
     if (Math.abs(e[i].rate - d[i].rate) / d[i].rate > rateTolerance) return true;
     if (Math.abs(e[i].amount - d[i].amount) / Math.max(d[i].amount, 1) > amountTolerance) {
@@ -214,4 +261,46 @@ export function needsRequote(
   }
 
   return false;
+}
+
+/** 一次執行要對帳戶做的動作 */
+export interface OfferActions {
+  /** 需撤銷的掛單 id */
+  cancel: number[];
+  /** 需送出的新掛單 */
+  submit: DesiredOffer[];
+}
+
+/**
+ * 比對現有掛單與目標，算出實際要做的動作。兩個陣列皆空代表維持不動。
+ *
+ * FRR 模式採「增量補掛」：已在排隊的 FRR 單一律保留，只把新回來的閒置資金補掛上去。
+ * FRR 價位常有大量資金排隊，若每次有資金回來就整批撤掉重掛，會一直失去排隊順位。
+ * LIMIT 模式沿用整批比對：超出容忍範圍才全部撤單重掛。
+ */
+export function planActions(
+  existing: ExistingOffer[],
+  deployable: number,
+  frrDaily: number,
+  cfg: StrategyConfig
+): OfferActions {
+  const desired = planOffers(deployable, frrDaily, cfg);
+  if (desired.length === 0) return { cancel: [], submit: [] };
+
+  if (desired[0].type === "LIMIT") {
+    return needsRequote(existing, desired)
+      ? { cancel: existing.map((o) => o.id), submit: desired }
+      : { cancel: [], submit: [] };
+  }
+
+  // 天期較長的 FRR 單（例如 Bitfinex 自動續期掛出的 120 天）同樣接得到需求，不必更動
+  const isKept = (o: ExistingOffer) =>
+    o.type === "FRRDELTAVAR" && o.period >= cfg.frrPeriodDays;
+  const cancel = existing.filter((o) => !isKept(o)).map((o) => o.id);
+  const keptTotal = existing.filter(isKept).reduce((sum, o) => sum + o.amount, 0);
+
+  const remaining = floorTo(budgetOf(deployable, cfg) - keptTotal, 2);
+  if (remaining < cfg.minOfferAmount) return { cancel, submit: [] };
+
+  return { cancel, submit: [{ ...desired[0], amount: remaining }] };
 }

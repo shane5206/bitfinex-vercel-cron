@@ -6,13 +6,17 @@ import {
   dailyRateToApy,
   needsRequote,
   parseLadder,
+  planActions,
   planOffers,
   type DesiredOffer,
   type ExistingOffer,
   type StrategyConfig,
 } from "./lib/funding-strategy";
 
+// 固定利率 ladder 的機制測試；預設的 FRR 模式於檔案末端另測
 const cfg: StrategyConfig = {
+  mode: "LIMIT",
+  frrPeriodDays: 30,
   tiers: DEFAULT_LADDER,
   minRateApy: 6,
   frrFloorMult: 0.8,
@@ -277,13 +281,13 @@ describe("利率 spike 時改掛長天期", () => {
 
 describe("needsRequote 判斷是否重掛", () => {
   const desired: DesiredOffer[] = [
-    { amount: 1000, rate: 0.0003, period: 2, mult: 1 },
-    { amount: 1000, rate: 0.0004, period: 2, mult: 1.3 },
+    { type: "LIMIT", amount: 1000, rate: 0.0003, period: 2, mult: 1 },
+    { type: "LIMIT", amount: 1000, rate: 0.0004, period: 2, mult: 1.3 },
   ];
 
   const matching: ExistingOffer[] = [
-    { id: 1, amount: 1000, rate: 0.0003, period: 2 },
-    { id: 2, amount: 1000, rate: 0.0004, period: 2 },
+    { id: 1, type: "LIMIT", amount: 1000, rate: 0.0003, period: 2 },
+    { id: 2, type: "LIMIT", amount: 1000, rate: 0.0004, period: 2 },
   ];
 
   it("完全相符時不應重掛", () => {
@@ -300,32 +304,32 @@ describe("needsRequote 判斷是否重掛", () => {
 
   it("利率小幅波動（容忍範圍內）不應重掛", () => {
     const drifted = [
-      { id: 1, amount: 1000, rate: 0.000306, period: 2 },
-      { id: 2, amount: 1000, rate: 0.0004, period: 2 },
+      { id: 1, type: "LIMIT", amount: 1000, rate: 0.000306, period: 2 },
+      { id: 2, type: "LIMIT", amount: 1000, rate: 0.0004, period: 2 },
     ];
     expect(needsRequote(drifted, desired)).toBe(false);
   });
 
   it("利率大幅偏離應重掛", () => {
     const drifted = [
-      { id: 1, amount: 1000, rate: 0.0002, period: 2 },
-      { id: 2, amount: 1000, rate: 0.0004, period: 2 },
+      { id: 1, type: "LIMIT", amount: 1000, rate: 0.0002, period: 2 },
+      { id: 2, type: "LIMIT", amount: 1000, rate: 0.0004, period: 2 },
     ];
     expect(needsRequote(drifted, desired)).toBe(true);
   });
 
   it("天期不同應重掛", () => {
     const drifted = [
-      { id: 1, amount: 1000, rate: 0.0003, period: 30 },
-      { id: 2, amount: 1000, rate: 0.0004, period: 2 },
+      { id: 1, type: "LIMIT", amount: 1000, rate: 0.0003, period: 30 },
+      { id: 2, type: "LIMIT", amount: 1000, rate: 0.0004, period: 2 },
     ];
     expect(needsRequote(drifted, desired)).toBe(true);
   });
 
   it("金額大幅變動應重掛（例如部分成交後有新資金）", () => {
     const drifted = [
-      { id: 1, amount: 1000, rate: 0.0003, period: 2 },
-      { id: 2, amount: 2000, rate: 0.0004, period: 2 },
+      { id: 1, type: "LIMIT", amount: 1000, rate: 0.0003, period: 2 },
+      { id: 2, type: "LIMIT", amount: 2000, rate: 0.0004, period: 2 },
     ];
     expect(needsRequote(drifted, desired)).toBe(true);
   });
@@ -355,5 +359,83 @@ describe("parseLadder 設定字串解析", () => {
     ["空字串", ""],
   ])("%s 應回傳 null 以便回退預設值", (_label, input) => {
     expect(parseLadder(input)).toBeNull();
+  });
+});
+
+describe("FRR 模式（預設）", () => {
+  const frrCfg: StrategyConfig = { ...cfg, mode: "FRR" };
+  const frrOffer = (id: number, amount: number, period = 30): ExistingOffer => ({
+    id,
+    type: "FRRDELTAVAR",
+    amount,
+    rate: 0,
+    period,
+  });
+
+  it("應以單一 FRR 浮動單出借全部資金，偏移量為 0、天期 30 天", () => {
+    expect(planOffers(1234.567, REAL_FRR, frrCfg)).toEqual([
+      { type: "FRRDELTAVAR", amount: 1234.56, rate: 0, period: 30, mult: 1 },
+    ]);
+  });
+
+  it("沒有掛單時應送出一筆 FRR 單", () => {
+    const actions = planActions([], 1000, REAL_FRR, frrCfg);
+    expect(actions.cancel).toEqual([]);
+    expect(actions.submit).toMatchObject([{ type: "FRRDELTAVAR", amount: 1000 }]);
+  });
+
+  it("有新資金回來時只補掛差額，不撤掉排隊中的 FRR 單", () => {
+    const actions = planActions([frrOffer(1, 600)], 1000, REAL_FRR, frrCfg);
+    expect(actions.cancel).toEqual([]);
+    expect(actions.submit).toMatchObject([{ amount: 400 }]);
+  });
+
+  it("差額低於單筆最低金額時維持不動", () => {
+    expect(planActions([frrOffer(1, 900)], 1000, REAL_FRR, frrCfg)).toEqual({
+      cancel: [],
+      submit: [],
+    });
+  });
+
+  it("自動續期掛出的較長天期 FRR 單應保留", () => {
+    expect(planActions([frrOffer(1, 1000, 120)], 1000, REAL_FRR, frrCfg)).toEqual({
+      cancel: [],
+      submit: [],
+    });
+  });
+
+  it("舊的固定利率單與過短天期的 FRR 單應撤掉換成 FRR 單", () => {
+    const existing: ExistingOffer[] = [
+      { id: 1, type: "LIMIT", amount: 800, rate: REAL_FRR, period: 2 },
+      frrOffer(2, 200, 2),
+    ];
+    const actions = planActions(existing, 1000, REAL_FRR, frrCfg);
+    expect(actions.cancel).toEqual([1, 2]);
+    expect(actions.submit).toMatchObject([{ type: "FRRDELTAVAR", amount: 1000 }]);
+  });
+
+  it("動用上限應把已在排隊的 FRR 單算進去", () => {
+    const capped = { ...frrCfg, maxDeploy: 500 };
+    expect(planActions([frrOffer(1, 300)], 2000, REAL_FRR, capped).submit).toMatchObject([
+      { amount: 200 },
+    ]);
+    expect(planActions([frrOffer(1, 500)], 2000, REAL_FRR, capped).submit).toEqual([]);
+  });
+
+  it("FRR 跌破絕對下限時應退回掛在下限的固定利率單，不賤價出借", () => {
+    const actions = planActions([frrOffer(1, 1000)], 1000, apyToDailyRate(3), frrCfg);
+    expect(actions.cancel).toEqual([1]);
+    expect(actions.submit.length).toBeGreaterThan(0);
+    for (const offer of actions.submit) {
+      expect(offer.type).toBe("LIMIT");
+      expect(dailyRateToApy(offer.rate)).toBeGreaterThanOrEqual(6);
+    }
+  });
+
+  it("FRR 異常時不得撤單也不得掛單", () => {
+    expect(planActions([frrOffer(1, 1000)], 1000, Number.NaN, frrCfg)).toEqual({
+      cancel: [],
+      submit: [],
+    });
   });
 });

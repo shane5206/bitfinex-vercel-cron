@@ -128,8 +128,79 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// server/lib/funding.ts
+var PUBLIC_API = "https://api-pub.bitfinex.com";
+async function fetchFrrHistory(symbol) {
+  const res = await fetch(
+    `${PUBLIC_API}/v2/funding/stats/${encodeURIComponent(symbol)}/hist?limit=250`
+  );
+  const data = await res.json();
+  if (!Array.isArray(data) || data[0] === "error") {
+    throw new Error(`\u7121\u6CD5\u53D6\u5F97 ${symbol} FRR \u6B77\u53F2: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+  const points = [];
+  for (const row of data) {
+    if (!Array.isArray(row)) continue;
+    const [mts, , , frr] = row;
+    if (typeof mts === "number" && typeof frr === "number" && frr > 0) {
+      points.push({ mts, frr: frr * 365 });
+    }
+  }
+  return points;
+}
+
+// server/lib/funding-efficiency.ts
+var FUNDING_FEE_RATE = 0.15;
+var LOW_CAPTURE_THRESHOLD = 0.85;
+var MIN_DAYS_FOR_ALERT = 3;
+var MIN_PRINCIPAL = 150;
+var DAY_MS = 24 * 60 * 60 * 1e3;
+var PAYOUT_OFFSET_MS = 90 * 60 * 1e3;
+function utcDay(date) {
+  return new Date(date).toISOString().slice(0, 10);
+}
+function frrByPayoutDay(points) {
+  const sums = /* @__PURE__ */ new Map();
+  for (const { mts, frr } of points) {
+    const day = utcDay(mts - PAYOUT_OFFSET_MS + DAY_MS);
+    const acc = sums.get(day) ?? { sum: 0, n: 0 };
+    acc.sum += frr;
+    acc.n += 1;
+    sums.set(day, acc);
+  }
+  return new Map(Array.from(sums, ([day, { sum, n }]) => [day, sum / n]));
+}
+function computeEfficiency(income, frrByDay) {
+  const usable = income.filter((d) => d.principal > 0 && (frrByDay.get(d.day) ?? 0) > 0).sort((a, b) => a.day.localeCompare(b.day));
+  if (usable.length === 0) return null;
+  let interest = 0;
+  let expected = 0;
+  let principal = 0;
+  for (const d of usable) {
+    interest += d.interest;
+    expected += d.principal * frrByDay.get(d.day) * (1 - FUNDING_FEE_RATE);
+    principal += d.principal;
+  }
+  const days = usable.length;
+  const latest = usable[days - 1];
+  const capture = interest / expected;
+  return {
+    days,
+    netApy: interest / principal * 365 * 100,
+    frrNetApy: expected / principal * 365 * 100,
+    capture,
+    idleEquivalent: Math.max(0, 1 - capture) * latest.principal,
+    dailyShortfall: Math.max(0, expected - interest) / days,
+    alert: latest.principal >= MIN_PRINCIPAL && // 整天零利息在正常出借時不會發生，不必等滿天數
+    (latest.interest === 0 || days >= MIN_DAYS_FOR_ALERT && capture < LOW_CAPTURE_THRESHOLD)
+  };
+}
+
 // server/lib/telegram.ts
-function formatInterestReport(results, executedAt) {
+function escapeHtml(text2) {
+  return text2.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function formatInterestReport(results, executedAt, efficiency = {}) {
   const dateStr = executedAt.toLocaleString("zh-TW", {
     timeZone: "Asia/Taipei",
     year: "numeric",
@@ -149,19 +220,20 @@ function formatInterestReport(results, executedAt) {
 `;
   for (const result of results) {
     if (result.error) {
-      message += `<b>${result.accountName}:</b>
+      message += `<b>${escapeHtml(result.accountName)}:</b>
 `;
-      message += `\u274C \u67E5\u8A62\u5931\u6557: ${result.error}
+      message += `\u274C \u67E5\u8A62\u5931\u6557: ${escapeHtml(result.error)}
 
 `;
     } else {
-      message += `<b>${result.accountName}:</b>
+      message += `<b>${escapeHtml(result.accountName)}:</b>
 `;
       message += `\u{1F4B0} ${result.totalInterest.toFixed(8)} ${result.currency}`;
       message += result.entries > 0 ? ` (${result.entries} \u7B46)
-
 ` : `
-
+`;
+      message += formatEfficiency(efficiency[result.accountName]);
+      message += `
 `;
     }
   }
@@ -173,6 +245,16 @@ function formatInterestReport(results, executedAt) {
 `;
   message += `<i>\u6210\u529F\u67E5\u8A62 ${successCount}/${results.length} \u500B\u5E33\u6236</i>`;
   return message;
+}
+function formatEfficiency(e) {
+  if (!e) return "";
+  let text2 = `\u{1F4D0} \u8FD1 ${e.days} \u65E5\u5E74\u5316 ${e.netApy.toFixed(2)}%\uFF08FRR \u6DE8\u503C ${e.frrNetApy.toFixed(2)}%\uFF0C\u5BE6\u6536\u7387 ${(e.capture * 100).toFixed(0)}%\uFF09
+`;
+  if (e.alert) {
+    text2 += `\u26A0\uFE0F <b>\u6536\u76CA\u504F\u4F4E</b>\uFF1A\u7D04\u7B49\u65BC ${e.idleEquivalent.toFixed(0)} USD \u9592\u7F6E\uFF0C\u6BCF\u65E5\u5C11\u8CFA\u7D04 ${e.dailyShortfall.toFixed(2)} USD\uFF0C\u8ACB\u6AA2\u67E5\u653E\u8CB8\u72C0\u614B
+`;
+  }
+  return text2;
 }
 async function sendTelegramMessage(botToken, chatId, text2, retries = 3) {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
@@ -276,6 +358,21 @@ async function getDb() {
   }
   return _db;
 }
+async function queryInterestSnapshots(days = 365) {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot query interest snapshots: database not available");
+    return [];
+  }
+  const startDate = /* @__PURE__ */ new Date();
+  startDate.setDate(startDate.getDate() - days);
+  try {
+    return await db.select().from(interestSnapshots).where(gte(interestSnapshots.snapshotDate, startDate)).orderBy(desc(interestSnapshots.snapshotDate));
+  } catch (error) {
+    console.error("[Database] Failed to query interest snapshots:", error);
+    return [];
+  }
+}
 async function insertInterestSnapshot(snapshotDate, accountName, interestUsd, interestCount, principalUsd) {
   const db = await getDb();
   if (!db) {
@@ -318,6 +415,29 @@ function withTimeout(promise, ms, label) {
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
+var ANALYSIS_TIMEOUT_MS = 4e3;
+function optional(promise, fallback, label) {
+  return withTimeout(promise, ANALYSIS_TIMEOUT_MS, label).catch((err) => {
+    console.warn(`[CronJob] ${label}\u5931\u6557\uFF0C\u7565\u904E\u6548\u7387\u5206\u6790:`, err);
+    return fallback;
+  });
+}
+function buildEfficiency(results, snapshots, frrByDay, executedAt) {
+  const today = utcDay(executedAt);
+  const firstDay = utcDay(executedAt.getTime() - (MIN_DAYS_FOR_ALERT - 1) * 24 * 60 * 60 * 1e3);
+  const out = {};
+  for (const r of results) {
+    if (r.error) continue;
+    const income = snapshots.filter((s) => s.accountName === r.accountName).map((s) => ({
+      day: utcDay(s.snapshotDate),
+      interest: Number(s.interestUsd),
+      principal: Number(s.principalUsd ?? 0)
+    })).filter((d) => d.day >= firstDay && d.day < today);
+    income.push({ day: today, interest: r.totalInterest, principal: r.principal ?? 0 });
+    out[r.accountName] = computeEfficiency(income, frrByDay);
+  }
+  return out;
+}
 async function runDailyReport() {
   const startTime = Date.now();
   console.log(`[CronJob] \u958B\u59CB\u57F7\u884C\u6BCF\u65E5\u5229\u606F\u5831\u544A - ${(/* @__PURE__ */ new Date()).toISOString()}`);
@@ -346,6 +466,16 @@ async function runDailyReport() {
     { key: account1Key, secret: account1Secret, name: account1Name },
     { key: account2Key, secret: account2Secret, name: account2Name }
   ];
+  const frrPromise = optional(
+    fetchFrrHistory("fUSD").then(frrByPayoutDay),
+    /* @__PURE__ */ new Map(),
+    "FRR \u6B77\u53F2\u67E5\u8A62"
+  );
+  const historyPromise = optional(
+    queryInterestSnapshots(MIN_DAYS_FOR_ALERT),
+    [],
+    "\u5229\u606F\u5FEB\u7167\u67E5\u8A62"
+  );
   const results = await fetchAllAccountsInterest(accounts);
   for (const result of results) {
     if (result.error) {
@@ -355,7 +485,8 @@ async function runDailyReport() {
     }
   }
   const executedAt = /* @__PURE__ */ new Date();
-  const message = formatInterestReport(results, executedAt);
+  const efficiency = buildEfficiency(results, await historyPromise, await frrPromise, executedAt);
+  const message = formatInterestReport(results, executedAt, efficiency);
   console.log("[CronJob] \u767C\u9001 Telegram \u901A\u77E5...");
   const telegramResult = await sendTelegramMessage(telegramBotToken, telegramChatId, message);
   try {
@@ -397,7 +528,7 @@ async function runDailyReport() {
 async function handler(req, res) {
   const authHeader = req.headers["authorization"];
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   try {
