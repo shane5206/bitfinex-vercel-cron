@@ -65,4 +65,5 @@
 - [x] 每日報告與 Dashboard 新增實收率與閒置警示
 - [x] 送單遇網路錯誤不重送，避免重複掛單
 - [x] Telegram 錯誤訊息跳脫 HTML，避免整則報告被拒收
-- [ ] Dashboard 與手動觸發端點目前完全公開，需加上存取限制
+- [x] Dashboard 與手動觸發端點加上密碼保護（環境變數 DASHBOARD_PASSWORD，至少 12 個字元；未設定時鎖住）
+- [x] 每日報告端點在未設定 CRON_SECRET 時改為拒絕執行

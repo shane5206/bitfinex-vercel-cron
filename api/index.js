@@ -11,6 +11,7 @@ var COOKIE_NAME = "app_session_id";
 var ONE_YEAR_MS = 1e3 * 60 * 60 * 24 * 365;
 var AXIOS_TIMEOUT_MS = 3e4;
 var UNAUTHED_ERR_MSG = "Please login (10001)";
+var DASHBOARD_LOCKED_MSG = "Dashboard locked (10003)";
 var NOT_ADMIN_ERR_MSG = "You do not have required permission (10002)";
 
 // server/db.ts
@@ -479,8 +480,8 @@ function registerOAuthRoutes(app2) {
         name: userInfo.name || "",
         expiresInMs: ONE_YEAR_MS
       });
-      const cookieOptions = getSessionCookieOptions(req);
-      res.cookie(COOKIE_NAME, sessionToken, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+      const cookieOptions2 = getSessionCookieOptions(req);
+      res.cookie(COOKIE_NAME, sessionToken, { ...cookieOptions2, maxAge: ONE_YEAR_MS });
       res.redirect(302, "/");
     } catch (error) {
       console.error("[OAuth] Callback failed", error);
@@ -1044,7 +1045,7 @@ async function runDailyReport() {
 async function dailyReportHandler(req, res) {
   const authHeader = req.headers.authorization;
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
@@ -1056,25 +1057,147 @@ async function dailyReportHandler(req, res) {
   }
 }
 
-// server/routers.ts
+// server/dashboard.ts
+import { TRPCError as TRPCError3 } from "@trpc/server";
+import { parse as parseCookie } from "cookie";
 import { z as z2 } from "zod";
+
+// server/lib/dashboard-auth.ts
+import crypto2 from "crypto";
+var DASHBOARD_COOKIE = "dashboard_session";
+var SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+var MIN_PASSWORD_LENGTH = 12;
+var MAX_FAILURES = 10;
+var FAILURE_WINDOW_MS = 15 * 60 * 1e3;
+function getDashboardPassword() {
+  const password = process.env.DASHBOARD_PASSWORD ?? "";
+  return password.length >= MIN_PASSWORD_LENGTH ? password : null;
+}
+function safeEqual(a, b) {
+  const digest = (v) => crypto2.createHash("sha256").update(v).digest();
+  return crypto2.timingSafeEqual(digest(a), digest(b));
+}
+function isPasswordCorrect(input) {
+  const password = getDashboardPassword();
+  return password !== null && safeEqual(input, password);
+}
+function sign(payload, password) {
+  const key = `dashboard:${process.env.JWT_SECRET ?? ""}:${password}`;
+  return crypto2.createHmac("sha256", key).update(payload).digest("base64url");
+}
+function createSessionToken(now = Date.now()) {
+  const password = getDashboardPassword();
+  if (!password) throw new Error("DASHBOARD_PASSWORD \u672A\u8A2D\u5B9A");
+  const expires = String(now + SESSION_TTL_MS);
+  return `${expires}.${sign(expires, password)}`;
+}
+function isSessionValid(token, now = Date.now()) {
+  const password = getDashboardPassword();
+  if (!password || !token) return false;
+  const [expires, signature] = token.split(".");
+  if (!expires || !signature || !safeEqual(signature, sign(expires, password)))
+    return false;
+  return Number(expires) > now;
+}
+var failures = /* @__PURE__ */ new Map();
+function registerAttempt(client, now = Date.now()) {
+  for (const [key, entry2] of Array.from(failures)) {
+    if (entry2.resetAt <= now) failures.delete(key);
+  }
+  const entry = failures.get(client) ?? {
+    count: 0,
+    resetAt: now + FAILURE_WINDOW_MS
+  };
+  entry.count += 1;
+  failures.set(client, entry);
+  return entry.count <= MAX_FAILURES;
+}
+function clearAttempts(client) {
+  failures.delete(client);
+}
+
+// server/dashboard.ts
+var FAILED_LOGIN_DELAY_MS = 800;
+function isUnlocked(req) {
+  return isSessionValid(
+    parseCookie(req.headers.cookie ?? "")[DASHBOARD_COOKIE]
+  );
+}
+function cookieOptions(req) {
+  return { ...getSessionCookieOptions(req), sameSite: "lax" };
+}
+function clientAddress(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
+  return first || req.socket?.remoteAddress || "unknown";
+}
+var dashboardProcedure = publicProcedure.use(({ ctx, next }) => {
+  if (!isUnlocked(ctx.req)) {
+    throw new TRPCError3({
+      code: "UNAUTHORIZED",
+      message: DASHBOARD_LOCKED_MSG
+    });
+  }
+  return next();
+});
+var dashboardRouter = router({
+  status: publicProcedure.query(({ ctx }) => ({
+    configured: getDashboardPassword() !== null,
+    unlocked: isUnlocked(ctx.req)
+  })),
+  login: publicProcedure.input(z2.object({ password: z2.string().min(1).max(256) })).mutation(async ({ ctx, input }) => {
+    if (!getDashboardPassword()) {
+      throw new TRPCError3({
+        code: "PRECONDITION_FAILED",
+        message: "\u4F3A\u670D\u5668\u5C1A\u672A\u8A2D\u5B9A\u5BC6\u78BC"
+      });
+    }
+    const client = clientAddress(ctx.req);
+    if (!registerAttempt(client)) {
+      throw new TRPCError3({
+        code: "TOO_MANY_REQUESTS",
+        message: "\u5617\u8A66\u6B21\u6578\u904E\u591A\uFF0C\u8ACB 15 \u5206\u9418\u5F8C\u518D\u8A66"
+      });
+    }
+    if (!isPasswordCorrect(input.password)) {
+      await new Promise(
+        (resolve) => setTimeout(resolve, FAILED_LOGIN_DELAY_MS)
+      );
+      throw new TRPCError3({ code: "UNAUTHORIZED", message: "\u5BC6\u78BC\u932F\u8AA4" });
+    }
+    clearAttempts(client);
+    ctx.res.cookie(DASHBOARD_COOKIE, createSessionToken(), {
+      ...cookieOptions(ctx.req),
+      maxAge: SESSION_TTL_MS
+    });
+    return { success: true };
+  }),
+  logout: publicProcedure.mutation(({ ctx }) => {
+    ctx.res.clearCookie(DASHBOARD_COOKIE, cookieOptions(ctx.req));
+    return { success: true };
+  })
+});
+
+// server/routers.ts
+import { z as z3 } from "zod";
 var appRouter = router({
   system: systemRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     logout: publicProcedure.mutation(({ ctx }) => {
-      const cookieOptions = getSessionCookieOptions(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      const cookieOptions2 = getSessionCookieOptions(ctx.req);
+      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions2, maxAge: -1 });
       return {
         success: true
       };
     })
   }),
+  dashboard: dashboardRouter,
   cron: router({
     /**
-     * 手動觸發每日利息報告（公開端點，由前端 Dashboard 呼叫）
+     * 手動觸發每日利息報告（需先解鎖 Dashboard）
      */
-    triggerReport: publicProcedure.mutation(async () => {
+    triggerReport: dashboardProcedure.mutation(async () => {
       return await runDailyReport();
     })
   }),
@@ -1082,13 +1205,13 @@ var appRouter = router({
     /**
      * 查詢過去 N 天的利息快照
      */
-    getSnapshots: publicProcedure.input(z2.object({ days: z2.number().int().positive().default(365) })).query(async ({ input }) => {
+    getSnapshots: dashboardProcedure.input(z3.object({ days: z3.number().int().positive().default(365) })).query(async ({ input }) => {
       return await queryInterestSnapshots(input.days);
     }),
     /**
      * 近 7 日各帳戶收益效率（實收 vs 本金全額以 FRR 出借）
      */
-    getEfficiency: publicProcedure.query(async () => {
+    getEfficiency: dashboardProcedure.query(async () => {
       const [snapshots, frr] = await Promise.all([
         queryInterestSnapshots(7),
         fetchFrrHistory("fUSD").then(frrByPayoutDay)
@@ -1111,10 +1234,10 @@ var appRouter = router({
     /**
      * 查詢指定帳戶過去 N 天的利息快照
      */
-    getSnapshotsByAccount: publicProcedure.input(
-      z2.object({
-        accountName: z2.string(),
-        days: z2.number().int().positive().default(365)
+    getSnapshotsByAccount: dashboardProcedure.input(
+      z3.object({
+        accountName: z3.string(),
+        days: z3.number().int().positive().default(365)
       })
     ).query(async ({ input }) => {
       return await queryInterestSnapshotsByAccount(input.accountName, input.days);

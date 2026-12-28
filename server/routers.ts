@@ -3,6 +3,7 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { runDailyReport } from "./cron/daily-report";
+import { dashboardProcedure, dashboardRouter } from "./dashboard";
 import { queryInterestSnapshots, queryInterestSnapshotsByAccount } from "./db";
 import { fetchFrrHistory } from "./lib/funding";
 import { computeEfficiency, frrByPayoutDay, utcDay, type DailyIncome } from "./lib/funding-efficiency";
@@ -21,11 +22,13 @@ export const appRouter = router({
     }),
   }),
 
+  dashboard: dashboardRouter,
+
   cron: router({
     /**
-     * 手動觸發每日利息報告（公開端點，由前端 Dashboard 呼叫）
+     * 手動觸發每日利息報告（需先解鎖 Dashboard）
      */
-    triggerReport: publicProcedure.mutation(async () => {
+    triggerReport: dashboardProcedure.mutation(async () => {
       return await runDailyReport();
     }),
   }),
@@ -34,7 +37,7 @@ export const appRouter = router({
     /**
      * 查詢過去 N 天的利息快照
      */
-    getSnapshots: publicProcedure
+    getSnapshots: dashboardProcedure
       .input(z.object({ days: z.number().int().positive().default(365) }))
       .query(async ({ input }) => {
         return await queryInterestSnapshots(input.days);
@@ -43,7 +46,7 @@ export const appRouter = router({
     /**
      * 近 7 日各帳戶收益效率（實收 vs 本金全額以 FRR 出借）
      */
-    getEfficiency: publicProcedure.query(async () => {
+    getEfficiency: dashboardProcedure.query(async () => {
       const [snapshots, frr] = await Promise.all([
         queryInterestSnapshots(7),
         fetchFrrHistory("fUSD").then(frrByPayoutDay),
@@ -69,7 +72,7 @@ export const appRouter = router({
     /**
      * 查詢指定帳戶過去 N 天的利息快照
      */
-    getSnapshotsByAccount: publicProcedure
+    getSnapshotsByAccount: dashboardProcedure
       .input(
         z.object({
           accountName: z.string(),

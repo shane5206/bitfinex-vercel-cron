@@ -19,7 +19,8 @@ export default async function handler(
   const authHeader = req.headers["authorization"];
   const cronSecret = process.env.CRON_SECRET;
 
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  // 回應含利息資料且會發送通知，因此未設定 CRON_SECRET 時一律拒絕，不可放行
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 

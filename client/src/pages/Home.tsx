@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { Clock, TrendingUp, Send, CheckCircle, AlertCircle, Loader2, RefreshCw, BarChart3 } from "lucide-react";
+import { Clock, TrendingUp, Send, CheckCircle, AlertCircle, Loader2, RefreshCw, BarChart3, LogOut } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
 
@@ -42,6 +42,11 @@ export default function Home() {
     onError: (err) => {
       toast.error(`請求失敗：${err.message}`);
     },
+  });
+
+  const logoutMutation = trpc.dashboard.logout.useMutation({
+    // 重新載入以清除記憶體中的收益資料
+    onSuccess: () => window.location.reload(),
   });
 
   const isTriggering = triggerMutation.isPending;
@@ -121,10 +126,22 @@ export default function Home() {
               <p className="text-xs text-gray-400">每日自動通知系統</p>
             </div>
           </div>
-          <Badge variant="outline" className="border-green-500/30 text-green-400 bg-green-500/10 text-xs">
-            <span className="w-1.5 h-1.5 rounded-full bg-green-400 mr-1.5 animate-pulse inline-block" />
-            運行中
-          </Badge>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="border-green-500/30 text-green-400 bg-green-500/10 text-xs">
+              <span className="w-1.5 h-1.5 rounded-full bg-green-400 mr-1.5 animate-pulse inline-block" />
+              運行中
+            </Badge>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => logoutMutation.mutate()}
+              disabled={logoutMutation.isPending}
+              className="text-gray-400 hover:text-white hover:bg-gray-800"
+            >
+              <LogOut className="w-4 h-4 mr-1.5" />
+              登出
+            </Button>
+          </div>
         </div>
       </header>
 
@@ -446,6 +463,7 @@ export default function Home() {
                   "TELEGRAM_BOT_TOKEN",
                   "TELEGRAM_CHAT_ID",
                   "CRON_SECRET",
+                  "DASHBOARD_PASSWORD",
                 ].map((v) => (
                   <code key={v} className="text-xs bg-gray-800 text-green-400 px-2 py-1 rounded font-mono">
                     {v}
